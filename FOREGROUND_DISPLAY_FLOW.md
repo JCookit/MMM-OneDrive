@@ -26,6 +26,14 @@ Startup:
 3. Backend initializes OneDrive, cache, scan state, the vision worker when Ken Burns is enabled, and the resize worker when `imageResize.backend` is `sharpWorker`.
 4. Backend may send `SCAN_COMPLETE`; frontend calls `requestNextPhoto()`, but `processingRequested` should suppress duplicate in-flight requests.
 
+Source scanning and cache:
+
+- `albums`, `sharedAlbums`, and `folders` feed the same photo list and display pipeline. Shared albums resolve an invite URL to the owner drive and album IDs during scanning.
+- Shared photo slideshow IDs include the owning drive; `_driveItemId` retains the original Graph ID for thumbnail requests and expired download URL refreshes. `_sharedAlbumKey` selects the source label in `RENDER_PHOTO`.
+- Resolved shared albums have their own startup cache. A shared album that cannot be resolved or read is skipped; other sources continue to load.
+- Shared-album logs include resolution start/result, scan totals (selected/failed/duplicate), cache freshness/load count, and indexing start/result with owner drive and album IDs and elapsed times. `Shared album page indexed` reports received, accepted, skipped, and cumulative photo counts per page.
+- `PIPELINE_TELEMETRY` includes `photoId` and `source` (`type`, `name`, `id`, `driveId`, `itemId`) for albums, shared albums, and folders, alongside the existing resize, vision, timing, and memory stages. Correlate frontend photo IDs with this record. Invite URLs and encoded sharing tokens are excluded from these fields.
+
 Normal display:
 
 1. Backend receives `NEXT_PHOTO`.

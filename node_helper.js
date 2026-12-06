@@ -585,6 +585,14 @@ function createPhotoPipelineTelemetry(photo, config) {
         outcome,
         totalElapsedMs: Date.now() - startedAt,
         filename: photo?.filename || null,
+        photoId: photo?.id || null,
+        source: {
+          type: photo?._sharedAlbumKey ? 'sharedAlbum' : photo?._folderId ? 'folder' : 'album',
+          name: photo?._folderTitle || photo?._albumTitle || null,
+          id: photo?._sharedAlbumKey || photo?._folderId || photo?._albumId || null,
+          driveId: photo?.parentReference?.driveId || null,
+          itemId: photo?._driveItemId || photo?.id || null
+        },
         mimeType: photo?.mimeType || null,
         currentIndex: photo?._indexOfPhotos,
         configuredSize: {
@@ -636,6 +644,7 @@ const nodeHelperObject = {
     this.selectedAlbums = [];
     /** @type {microsoftgraph.DriveItem} */
     this.selectedFolders = [];
+    this.selectedSharedAlbums = [];
     this.localPhotoList = [];
     this.photoRefreshPointer = 0;
     this.queue = null;
@@ -659,6 +668,7 @@ const nodeHelperObject = {
     this.previousAnimationType = 'static'; // Default to static for first photo
 
     this.CACHE_ALBUMNS_PATH = path.resolve(this.path, "cache", "selectedAlbumsCache.json");
+    this.CACHE_SHARED_ALBUMS_PATH = path.resolve(this.path, "cache", "selectedSharedAlbumsCache.json");
     this.CACHE_FOLDERS_PATH = path.resolve(this.path, "cache", "selectedFoldersCache.json");
     this.CACHE_PHOTOLIST_PATH = path.resolve(this.path, "cache", "photoListCache.json");
     this.CACHE_CONFIG = path.resolve(this.path, "cache", "config.json");
@@ -2324,7 +2334,7 @@ const nodeHelperObject = {
     });
 
     this.albumsFilters = [];
-    for (const album of config.albums) {
+    for (const album of config.albums || []) {
       if (album.hasOwnProperty("source") && album.hasOwnProperty("flags")) {
         this.albumsFilters.push(new RE2(album.source, album.flags + "u"));
       } else {
@@ -2429,9 +2439,25 @@ const nodeHelperObject = {
       }
     }
 
+    const sharedCacheDt = new Date(await this.readCacheConfig("CACHE_SHARED_ALBUMS_PATH"));
+    const notExpiredSharedCache = Date.now() - sharedCacheDt.getTime() < ONE_DAY;
+    this.log_debug("notExpiredCacheSharedAlbum", { sharedCacheDt, notExpiredSharedCache });
+    if (notExpiredSharedCache && fs.existsSync(this.CACHE_SHARED_ALBUMS_PATH)) {
+      this.log_info("Loading cached shared albums list");
+      try {
+        const cachedSharedAlbums = JSON.parse(await readFile(this.CACHE_SHARED_ALBUMS_PATH, "utf-8"));
+        if (!Array.isArray(cachedSharedAlbums)) throw new Error("Invalid shared album cache");
+        this.selectedSharedAlbums = cachedSharedAlbums;
+        this.log_info("Loaded shared album cache", { count: this.selectedSharedAlbums.length });
+      } catch {
+        this.log_warn("Unable to load shared album cache; albums will be resolved during scanning.");
+      }
+    }
+
     if ((!Array.isArray(this.selectedAlbums) || this.selectedAlbums.length === 0) &&
-        (!Array.isArray(this.selectedFolders) || this.selectedFolders.length === 0)) {
-      this.log_warn("No valid albums or folders found. Skipping photo loading.");
+        (!Array.isArray(this.selectedFolders) || this.selectedFolders.length === 0) &&
+        (!Array.isArray(this.selectedSharedAlbums) || this.selectedSharedAlbums.length === 0)) {
+      this.log_warn("No valid albums, shared albums, or folders found. Skipping photo loading.");
       return false;
     }
 
@@ -2580,15 +2606,21 @@ const nodeHelperObject = {
     this.queue = null;
     await this.getAlbumList();
     await this.getFolderList();
+    await this.getSharedAlbumList();
     try {
-      if (this.selectedAlbums.length > 0 || this.selectedFolders.length > 0) {
+      if (this.selectedAlbums.length > 0 || this.selectedFolders.length > 0 || this.selectedSharedAlbums.length > 0) {
         await this.getImageList();
         this.savePhotoListCache();
         console.log("Sending SCAN_COMPLETE");
+        const configHash = await this.calculateConfigHash();
+        if (configHash) await this.saveCacheConfig("CACHE_HASH", configHash);
         this.sendSocketNotification("SCAN_COMPLETE");   // this will tell the front end to ask for a photo if it hasn't already
         return true;
       } else {
-        this.log_warn("There is no album or folder to get photos.");
+        this.localPhotoList = [];
+        this.photoRefreshPointer = 0;
+        this.savePhotoListCache();
+        this.log_warn("There is no album, shared album, or folder to get photos.");
         return false;
       }
     } catch (err) {
@@ -2601,7 +2633,7 @@ const nodeHelperObject = {
     /**
      * @type {microsoftgraph.DriveItem[]} 
      */
-    const albums = await this.getAlbums();
+    const albums = this.albumsFilters?.length ? await this.getAlbums() : [];
     /** 
      * @type {microsoftgraph.DriveItem[]} 
      */
@@ -2641,6 +2673,47 @@ const nodeHelperObject = {
       }
     }
     this.selectedAlbums = selectedAlbums;
+  },
+
+  getSharedAlbumList: async function () {
+    this.selectedSharedAlbums = [];
+    const entries = this.config.sharedAlbums || [];
+    if (!Array.isArray(entries)) {
+      this.log_warn("sharedAlbums must be an array of { shareUrl, name? } entries.");
+      return;
+    }
+    const startedAt = Date.now();
+    let failed = 0;
+    let duplicates = 0;
+    this.log_info("Getting shared album list", { configuredCount: entries.length });
+    for (const [index, entry] of entries.entries()) {
+      const resolveStartedAt = Date.now();
+      this.log_info(`Resolving shared album #${index + 1}`);
+      try {
+        const album = await oneDrivePhotosInstance.resolveSharedAlbum(entry);
+        if (!this.selectedSharedAlbums.some(a => a.key === album.key)) {
+          this.selectedSharedAlbums.push(album);
+          this.log_info("Resolved shared album", {
+            configIndex: index + 1, name: album.name, albumId: album.id,
+            driveId: album.driveId, key: album.key, elapsedMs: Date.now() - resolveStartedAt
+          });
+        } else {
+          duplicates++;
+          this.log_debug("Skipping duplicate shared album", { configIndex: index + 1, key: album.key });
+        }
+      } catch (error) {
+        failed++;
+        this.log_warn(`Shared album #${index + 1}: ${error.message}`, {
+          elapsedMs: Date.now() - resolveStartedAt
+        });
+      }
+    }
+    this.log_info("Finish Shared Album scanning", {
+      configuredCount: entries.length, selectedCount: this.selectedSharedAlbums.length,
+      failedCount: failed, duplicateCount: duplicates, elapsedMs: Date.now() - startedAt
+    });
+    await this.writeFileSafe(this.CACHE_SHARED_ALBUMS_PATH, JSON.stringify(this.selectedSharedAlbums, null, 4), "Shared album list cache");
+    await this.saveCacheConfig("CACHE_SHARED_ALBUMS_PATH", new Date().toISOString());
   },
 
   getFolderList: async function () {
@@ -2734,6 +2807,24 @@ const nodeHelperObject = {
         photos.push(...list);
       }
 
+      for (const album of this.selectedSharedAlbums || []) {
+        const startedAt = Date.now();
+        const context = { name: album.name, albumId: album.id, driveId: album.driveId, key: album.key };
+        this.log_info(`Prepare to get photo list from shared album '${album.name}'`, context);
+        try {
+          const list = await oneDrivePhotosInstance.getImageFromSharedAlbum(album, photoCondition);
+          photos.push(...list);
+          this.log_info(`Got ${list.length} photo(s) from shared album '${album.name}'`, {
+            ...context, photoCount: list.length, elapsedMs: Date.now() - startedAt
+          });
+        } catch (error) {
+          this.log_warn(`Unable to load shared album '${album.name}'; continuing with other sources.`, {
+            ...context, statusCode: error?.statusCode || null, errorCode: error?.code || null,
+            elapsedMs: Date.now() - startedAt
+          });
+        }
+      }
+
       // Process folders
       for (const folder of this.selectedFolders) {
         this.log_info(`Prepare to get photo list from folder '${folder.name}'`);
@@ -2767,6 +2858,8 @@ const nodeHelperObject = {
           this.photoRefreshPointer = 0;
         }
       } else {
+        this.localPhotoList = [];
+        this.photoRefreshPointer = 0;
         this.log_warn("photos.length is 0");
       }
     } catch (err) {
@@ -3001,8 +3094,9 @@ const nodeHelperObject = {
       const album = this.selectedAlbums.find((a) => a.id === photo._albumId);
       const folder = this.selectedFolders.find((f) => f.id === photo._folderId);
       
-      // Determine the source (album or folder) for display
-      const source = album || folder;
+      // Determine the album, shared album, or folder for display
+      const sharedAlbum = (this.selectedSharedAlbums || []).find(a => a.key === photo._sharedAlbumKey);
+      const source = sharedAlbum || album || folder;
 
       // Skip base64 encoding - send raw buffer to frontend
       // const base64 = buffer.toString("base64");

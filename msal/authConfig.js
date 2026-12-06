@@ -33,6 +33,16 @@ const protectedResources = {
     scopes: ["User.Read", "Files.Read", "offline_access"],
     // scopes: ["User.Read"],
   },
+  sharedAlbumScopes: ["User.Read", "Files.ReadWrite", "Files.Read.All", "offline_access"],
+  getSharedItem: {
+    endpoint: `${GRAPH_ENDPOINT_HOST}v1.0/shares/$$shareToken$$/driveItem`,
+  },
+  getBundleInDrive: {
+    endpoint: `${GRAPH_ENDPOINT_HOST}v1.0/drives/$$driveId$$/bundles/$$itemId$$`,
+  },
+  getChildrenInDrive: {
+    endpoint: `${GRAPH_ENDPOINT_HOST}v1.0/drives/$$driveId$$/items/$$itemId$$/children?$top=1000`,
+  },
   listAllAlbums: {
     endpoint: `${GRAPH_ENDPOINT_HOST}v1.0/me/drive/bundles?filter=${encodeURIComponent("bundle/album ne null")}`,
   },

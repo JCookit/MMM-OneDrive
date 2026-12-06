@@ -93,6 +93,12 @@ class OneDrivePhotos extends EventEmitter {
     this.emit("errorMessage", message);
   }
 
+  getAuthScopes() {
+    return Array.isArray(this.config.sharedAlbums) && this.config.sharedAlbums.length
+      ? protectedResources.sharedAlbumScopes
+      : protectedResources.graphMe.scopes;
+  }
+
   async onAuthReady() {
     const auth = new Auth(this.#debug);
     return new Promise((resolve, reject) => {
@@ -100,7 +106,7 @@ class OneDrivePhotos extends EventEmitter {
         this.log("onAuthReady ready");
         const authProvider = auth.AuthProvider;
         const tokenRequest = {
-          scopes: protectedResources.graphMe.scopes,
+          scopes: this.getAuthScopes(),
           correlationId: crypto.randomUUID(),
         };
         try {
@@ -134,16 +140,83 @@ class OneDrivePhotos extends EventEmitter {
   }
 
   async request(logContext, url, method = "get", data = null) {
-    this.logDebug((logContext ? `[${logContext}]` : "") + ` request ${method} URL: ${url}`);
+    // Sharing tokens encode the full invite link; do not include them in logs.
+    const safeUrl = url.replace(/\/shares\/[^/]+/g, "/shares/[redacted]");
+    this.logDebug((logContext ? `[${logContext}]` : "") + ` request ${method} URL: ${safeUrl}`);
     try {
       const ret = await this.#graphClient.api(url)[method](data);
       return ret;
     } catch (error) {
-      this.logError((logContext ? `[${logContext}]` : "") + ` request fail ${method} URL: ${url}`);
+      this.logError((logContext ? `[${logContext}]` : "") + ` request fail ${method} URL: ${safeUrl}`);
       this.logError((logContext ? `[${logContext}]` : "") + " data: ", JSON.stringify(data));
-      this.logError(error_to_string(error));
+      this.logError(url.includes("/shares/") ? `Shared item request failed (${error.statusCode || error.code || "unknown"})` : error_to_string(error));
       throw error;
     }
+  }
+
+  async resolveSharedAlbum(entry) {
+    if (!entry || typeof entry.shareUrl !== "string" ||
+        (entry.name !== undefined && typeof entry.name !== "string")) {
+      throw new Error("Expected { shareUrl: string, name?: string }");
+    }
+    let link;
+    try { link = new URL(entry.shareUrl); } catch { throw new Error("Invalid OneDrive sharing URL"); }
+    if (link.protocol !== "https:" || link.username || link.password ||
+        !["1drv.ms", "onedrive.live.com"].includes(link.hostname.toLowerCase())) {
+      throw new Error("Use an HTTPS OneDrive album sharing link (1drv.ms or onedrive.live.com)");
+    }
+    await this.onAuthReady();
+    const token = "u!" + Buffer.from(entry.shareUrl).toString("base64url");
+    let response;
+    try {
+      response = await this.request("resolveSharedAlbum",
+        protectedResources.getSharedItem.endpoint.replace("$$shareToken$$", token));
+    } catch (error) {
+      throw new Error(`Cannot access shared album (${error.statusCode || error.code || "unknown"}). Check the sharing link, account access, and consent.`);
+    }
+    let item = response?.remoteItem || response;
+    const driveId = item?.parentReference?.driveId;
+    if (!item?.id || !driveId) {
+      throw new Error("Sharing link did not resolve to an item with an owning drive ID");
+    }
+    // Graph may omit the bundle facet from /driveItem responses.
+    if (!item.bundle) {
+      try {
+        item = await this.request("getSharedAlbumMetadata",
+          protectedResources.getBundleInDrive.endpoint
+            .replace("$$driveId$$", encodeURIComponent(driveId))
+            .replace("$$itemId$$", encodeURIComponent(item.id)));
+      } catch (error) {
+        throw new Error(`Cannot read shared album metadata (${error.statusCode || error.code || "unknown"})`);
+      }
+    }
+    if (!item?.bundle?.album || !item.id) {
+      throw new Error("Sharing link did not resolve to a OneDrive photo album with a drive ID");
+    }
+    return {
+      id: item.id,
+      driveId,
+      name: entry.name || item.name || "Shared album",
+      key: `${driveId}:${item.id}`,
+    };
+  }
+
+  async getImageFromSharedAlbum(album, isValid = null, maxNum = 99999) {
+    const list = await this.getImageFromAlbum(album.id, isValid, maxNum, album.driveId);
+    return list.map(item => ({
+      ...item,
+      _driveItemId: item.id,
+      id: `${item.parentReference.driveId}:${item.id}`,
+      _sharedAlbumKey: album.key,
+      _albumTitle: album.name,
+    }));
+  }
+
+  getItemUrl(item) {
+    const driveId = item.parentReference?.driveId || this.#userId;
+    return protectedResources.getItem.endpoint
+      .replace("$$userId$$", encodeURIComponent(driveId))
+      .replace("$$itemId$$", encodeURIComponent(item._driveItemId || item.id));
   }
 
   async getAlbums() {
@@ -231,11 +304,12 @@ class OneDrivePhotos extends EventEmitter {
 
     await this.onAuthReady();
 
-    const userDriveEndpoint = protectedResources.getThumbnail.endpoint.replace("$$itemId$$", item.id);
+    const itemId = item._driveItemId || item.id;
+    const userDriveEndpoint = protectedResources.getThumbnail.endpoint.replace("$$itemId$$", encodeURIComponent(itemId));
     const driveSpecificEndpoint = item.parentReference?.driveId
       ? protectedResources.getThumbnailInDrive.endpoint
         .replace("$$driveId$$", item.parentReference.driveId)
-        .replace("$$itemId$$", item.id)
+        .replace("$$itemId$$", encodeURIComponent(itemId))
       : null;
 
     const attempts = [
@@ -332,9 +406,11 @@ class OneDrivePhotos extends EventEmitter {
     }
   }
 
-  async getImageFromAlbum(albumId, isValid = null, maxNum = 99999) {
+  async getImageFromAlbum(albumId, isValid = null, maxNum = 99999, driveId = null) {
     await this.onAuthReady();
-    const url = protectedResources.getChildrenInAlbum.endpoint.replace("$$userId$$", this.#userId).replace("$$albumId$$", albumId);
+    const url = driveId
+      ? protectedResources.getChildrenInDrive.endpoint.replace("$$driveId$$", encodeURIComponent(driveId)).replace("$$itemId$$", encodeURIComponent(albumId))
+      : protectedResources.getChildrenInAlbum.endpoint.replace("$$userId$$", this.#userId).replace("$$albumId$$", albumId);
 
     this.log("Indexing photos. album:", albumId);
     /**
@@ -376,7 +452,7 @@ class OneDrivePhotos extends EventEmitter {
                     item.fileSystemInfo?.createdDateTime ||
                     item.fileSystemInfo?.lastModifiedDateTime,
                 },
-                parentReference: item.parentReference,
+                parentReference: driveId ? { ...item.parentReference, driveId: item.parentReference?.driveId || driveId } : item.parentReference,
               };
               if (list.length < maxNum) {
                 if (item.image) {
@@ -448,6 +524,14 @@ class OneDrivePhotos extends EventEmitter {
             }
             this.logDebug(`Valid ${validCount} items in ${albumId}`);
             const endTime = Date.now();
+            if (driveId) {
+              this.log("Shared album page indexed", {
+                albumId, driveId, page: loopCycle + 1, receivedCount: childrenItems.length,
+                acceptedCount: validCount, skippedCount: childrenItems.length - validCount,
+                totalAcceptedCount: list.length, hasNextPage: !!response["@odata.nextLink"],
+                elapsedMs: endTime - startTime
+              });
+            }
             this.logDebug(`getImages loop cycle ${loopCycle} took ${endTime - startTime} ms`);
             if (list.length >= maxNum) {
               this.log("Indexing photos done, found: ", list.length);
@@ -641,7 +725,7 @@ class OneDrivePhotos extends EventEmitter {
       const requestsValue = grp.map((item, i) => ({
         id: i,
         method: "GET",
-        url: getRelativeResourceUrl(protectedResources.getItem.endpoint.replace("$$userId$$", this.#userId).replace("$$itemId$$", item.id)),
+        url: getRelativeResourceUrl(this.getItemUrl(item)),
       }));
       if (requestsValue.length > 0) {
         const requestsPayload = {
@@ -679,7 +763,7 @@ class OneDrivePhotos extends EventEmitter {
     }
     await this.onAuthReady();
     this.log("received: ", item.id, " to refresh");
-    const url = protectedResources.getItem.endpoint.replace("$$userId$$", this.#userId).replace("$$itemId$$", item.id);
+    const url = this.getItemUrl(item);
 
     try {
       const response = await this.request("refreshItem", url, "get");

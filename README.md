@@ -153,7 +153,7 @@ Once properly installed, face detection provides:
 
 ### `albums`
 
-Now this module can access not only your owns but also shared. You can specify album title like this.
+Select albums in your own OneDrive by their exact title. For albums owned by someone else, use `sharedAlbums` below.
 
 ```js
 albums: ["My wedding", "family share", "Travle to Paris", "from Tom"],
@@ -161,6 +161,26 @@ albums: ["My wedding", "family share", "Travle to Paris", "from Tom"],
 
 - Caution. Too many albums and photos could make long bootup delay.
 - Remember this. You can only show max 8640 photos in a day. Manage your album what to show, it will make better performance.
+
+### `sharedAlbums`
+
+Display photo albums owned by someone else using the album sharing link they send you:
+
+```js
+albums: ["My own album"],
+sharedAlbums: [
+  { shareUrl: "https://1drv.ms/a/...", name: "Family photos" },
+],
+folders: ["Pictures/Mirror"],
+```
+
+`shareUrl` is required: use the original HTTPS `1drv.ms` or `onedrive.live.com` album sharing link, not an email tracking link. `name` is an optional display label; the album title is used by default. No other person's credentials or manually copied Graph IDs are needed. These entries are independent of `albums` and `folders`; any combination, including only shared albums, is supported. This feature is for personal OneDrive photo albums, not shared folders or work/school libraries.
+
+Sign in with the same Microsoft account that can open the album. Sharing links are resolved again on each scan so new photos are picked up. Resolved drive and album IDs are cached separately for startup. An invalid or inaccessible shared album is skipped without stopping other sources. Revoked links or access must be fixed by the album owner.
+
+When shared albums are configured, the module requests `Files.ReadWrite` (required by Microsoft's sharing-link API) and `Files.Read.All` (for reading shared content across drives), in addition to normal sign-in scopes. Microsoft may ask you to sign in and consent again. The module only reads albums and photos; it does not upload, edit, or delete them. Configurations without shared albums retain their existing scopes. Treat the sharing link as private configuration data.
+
+Shared album behavior has automated coverage, but should be verified with a real shared album before production use.
 
 ### `folders` (NEW)
 

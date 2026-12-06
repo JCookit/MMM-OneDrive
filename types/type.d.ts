@@ -35,6 +35,8 @@ export interface OneDriveMediaItem {
   filename: string;
   _albumId: string;
   _albumTitle: string;
+  _sharedAlbumKey?: string;
+  _driveItemId?: string; // Original Graph ID when slideshow ID is qualified by drive
   _folderId?: string;  // Present when photo comes from a folder
   _indexOfPhotos: number;
 }

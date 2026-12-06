@@ -3,6 +3,7 @@ import type { DriveItem } from "@microsoft/microsoft-graph-types";
 export type AutoInfoPositionFunction = boolean | ((album: DriveItem, target: DriveItem) => (number | string)[]) | null;
 export type Config = {
   albums: (string | RegExp)[];
+  sharedAlbums?: { shareUrl: string; name?: string }[];
   folders?: (string | RegExp)[];
   updateInterval: number;
   sort: "new" | "old" | "random";

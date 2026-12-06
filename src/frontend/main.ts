@@ -19,6 +19,7 @@ declare global {
 Module.register<Config>("MMM-OneDrive", {
   defaults: {
     albums: [],
+    sharedAlbums: [],
     updateInterval: 1000 * 30, // minimum 10 seconds.
     sort: "new", // "old", "random"
     condition: {
